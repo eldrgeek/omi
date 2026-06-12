@@ -79,21 +79,25 @@ class AudioMixer {
     func stop() {
         bufferLock.lock()
         isRunning = false
-        // Flush any remaining audio
-        processBuffers(flush: true)
+        let chunk = processBuffers(flush: true)
+        let callback = onMixedChunk
         micBuffer = Data()
         systemBuffer = Data()
         onMixedChunk = nil
         bufferLock.unlock()
+        // Invoke flush callback outside the lock to avoid deadlock if the caller
+        // re-enters stop() or setMicAudio() from within the chunk handler.
+        if let c = chunk { callback?(c) }
         log("AudioMixer: Stopped")
     }
 
     /// Add microphone audio (16kHz mono Int16 PCM)
     func setMicAudio(_ data: Data) {
         bufferLock.lock()
-        defer { bufferLock.unlock() }
-
-        guard isRunning else { return }
+        guard isRunning else {
+            bufferLock.unlock()
+            return
+        }
 
         micBuffer.append(data)
 
@@ -113,15 +117,19 @@ class AudioMixer {
             micBuffer.removeFirst(excess)
         }
 
-        processBuffers()
+        let chunk = processBuffers()
+        let callback = onMixedChunk
+        bufferLock.unlock()
+        if let c = chunk { callback?(c) }
     }
 
     /// Add system audio (16kHz mono Int16 PCM)
     func setSystemAudio(_ data: Data) {
         bufferLock.lock()
-        defer { bufferLock.unlock() }
-
-        guard isRunning else { return }
+        guard isRunning else {
+            bufferLock.unlock()
+            return
+        }
 
         systemBuffer.append(data)
 
@@ -139,7 +147,10 @@ class AudioMixer {
             systemBuffer.removeFirst(excess)
         }
 
-        processBuffers()
+        let chunk = processBuffers()
+        let callback = onMixedChunk
+        bufferLock.unlock()
+        if let c = chunk { callback?(c) }
     }
 
     // MARK: - Private Methods
@@ -152,13 +163,16 @@ class AudioMixer {
     /// stalled source with silence. This prevents a dead Core Audio Tap (e.g. from
     /// a permission timing issue) from blocking mic audio, and vice versa.
     ///
-    /// Must be called with bufferLock held.
-    private func processBuffers(flush: Bool = false) {
-        guard isRunning || flush else { return }
+    /// Must be called with bufferLock held. Returns the mixed chunk (if ready) so
+    /// the caller can invoke the callback *outside* the lock, preventing deadlock
+    /// when a re-entrant callback calls back into stop() or setMicAudio().
+    @discardableResult
+    private func processBuffers(flush: Bool = false) -> Data? {
+        guard isRunning || flush else { return nil }
 
         // Check if we have enough data (or flushing)
         let minRequired = flush ? 2 : minBufferBytes  // At least 1 sample (2 bytes) when flushing
-        guard micBuffer.count >= minRequired || systemBuffer.count >= minRequired else { return }
+        guard micBuffer.count >= minRequired || systemBuffer.count >= minRequired else { return nil }
 
         // Determine how many bytes to process (match the shorter buffer, aligned to sample boundary)
         let bytesToProcess: Int
@@ -192,17 +206,17 @@ class AudioMixer {
             if micStalled || sysStalled {
                 // Single-source mode: process whichever buffer has data, pad the other
                 let available = max(micBuffer.count, systemBuffer.count)
-                guard available >= minBufferBytes else { return }
+                guard available >= minBufferBytes else { return nil }
                 bytesToProcess = (available / 2) * 2
             } else {
                 // Normal dual-source mode: process when both have data
                 let minAvailable = min(micBuffer.count, systemBuffer.count)
-                guard minAvailable >= minBufferBytes else { return }
+                guard minAvailable >= minBufferBytes else { return nil }
                 bytesToProcess = (minAvailable / 2) * 2
             }
         }
 
-        guard bytesToProcess >= 2 else { return }
+        guard bytesToProcess >= 2 else { return nil }
 
         // Extract data from buffers
         let micData: Data
@@ -235,8 +249,7 @@ class AudioMixer {
             mixed = interleave(mic: micData, system: sysData)
         }
 
-        // Send to callback
-        onMixedChunk?(mixed)
+        return mixed
     }
 
     /// Sum two mono Int16 streams into a single mono Int16 stream.
