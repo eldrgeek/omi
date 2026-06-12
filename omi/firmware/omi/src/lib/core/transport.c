@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <hal/nrf_power.h>
 #include <math.h> // For float conversion in logs
+#include <shell/shell_bt_nus.h>
 #include <stdint.h>
 #include <zephyr/bluetooth/bluetooth.h>
 #include <zephyr/bluetooth/gatt.h>
@@ -16,7 +17,6 @@
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/settings/settings.h>
-#include <shell/shell_bt_nus.h>
 #include <zephyr/sys/atomic.h>
 #include <zephyr/sys/ring_buffer.h>
 
@@ -29,10 +29,10 @@
 #ifdef CONFIG_OMI_ENABLE_MONITOR
 #include "monitor.h"
 #endif
+#include "rtc.h"
 #include "sd_card.h"
 #include "settings.h"
 #include "storage.h"
-#include "rtc.h"
 LOG_MODULE_REGISTER(transport, CONFIG_LOG_DEFAULT_LEVEL);
 
 #ifdef CONFIG_OMI_ENABLE_RFSW_CTRL
@@ -51,6 +51,8 @@ extern bool is_charging;
 #endif
 static atomic_t pusher_stop_flag;
 
+/* F3: mutex protecting current_connection assignment/deref */
+K_MUTEX_DEFINE(conn_mutex);
 struct bt_conn *current_connection = NULL;
 uint16_t current_mtu = 0;
 uint16_t current_package_index = 0;
@@ -114,12 +116,15 @@ static void update_conn_params(struct bt_conn *conn);
 static void schedule_mtu_recheck(void);
 static void mtu_recheck_work_handler(struct k_work *work);
 static void exchange_func(struct bt_conn *conn, uint8_t att_err, struct bt_gatt_exchange_params *params);
+/* F2: BT settle work — moves PHY/DL/MTU sequence off the BT RX thread */
+static void ble_settle_work_handler(struct k_work *work);
+K_WORK_DELAYABLE_DEFINE(ble_settle_work, ble_settle_work_handler);
 
 // --- GATT Exchange MTU Params ---
 static struct bt_gatt_exchange_params exchange_params;
 
-#define MTU_RECHECK_DELAY_MS        800
-#define MTU_RECHECK_MAX_ATTEMPTS    6
+#define MTU_RECHECK_DELAY_MS 800
+#define MTU_RECHECK_MAX_ATTEMPTS 6
 static uint8_t mtu_recheck_attempts = 0;
 K_WORK_DELAYABLE_DEFINE(mtu_recheck_work, mtu_recheck_work_handler);
 
@@ -252,7 +257,7 @@ static ssize_t time_sync_write_handler(struct bt_conn *conn,
 
     LOG_INF("Time sync received: %u seconds", epoch_s);
 
-    int err = rtc_set_utc_time((uint64_t)epoch_s);
+    int err = rtc_set_utc_time((uint64_t) epoch_s);
     if (err) {
         LOG_ERR("Failed to set RTC time: %d", err);
         return BT_GATT_ERR(BT_ATT_ERR_UNLIKELY);
@@ -266,11 +271,8 @@ static ssize_t time_sync_write_handler(struct bt_conn *conn,
     return len;
 }
 
-static ssize_t time_sync_read_handler(struct bt_conn *conn,
-                                      const struct bt_gatt_attr *attr,
-                                      void *buf,
-                                      uint16_t len,
-                                      uint16_t offset)
+static ssize_t
+time_sync_read_handler(struct bt_conn *conn, const struct bt_gatt_attr *attr, void *buf, uint16_t len, uint16_t offset)
 {
     uint32_t epoch_s = get_utc_time();
     LOG_INF("Time sync read: %u seconds", epoch_s);
@@ -515,9 +517,9 @@ static void exchange_func(struct bt_conn *conn, uint8_t att_err, struct bt_gatt_
 //
 
 #ifdef CONFIG_OMI_ENABLE_BATTERY
-#define BATTERY_REFRESH_INTERVAL_CONNECTED   5000 // 5 seconds
+#define BATTERY_REFRESH_INTERVAL_CONNECTED 5000     // 5 seconds
 #define BATTERY_REFRESH_INTERVAL_DISCONNECTED 10000 // 10 seconds
-#define CONFIG_OMI_BATTERY_CRITICAL_MV  3500  // mV
+#define CONFIG_OMI_BATTERY_CRITICAL_MV 3500         // mV
 uint8_t battery_percentage = 0;
 static int8_t charging_status_last_notified = -1;
 void broadcast_battery_level(struct k_work *work_item);
@@ -528,8 +530,7 @@ static int notify_charging_status(struct bt_conn *conn, bool force_notify)
         return -ENOTCONN;
     }
 
-    if (!bt_gatt_is_subscribed(
-            conn, &settings_service.attrs[6], BT_GATT_CCC_NOTIFY)) {
+    if (!bt_gatt_is_subscribed(conn, &settings_service.attrs[6], BT_GATT_CCC_NOTIFY)) {
         return 0;
     }
 
@@ -538,8 +539,7 @@ static int notify_charging_status(struct bt_conn *conn, bool force_notify)
         return 0;
     }
 
-    int err = bt_gatt_notify(
-        conn, &settings_service.attrs[6], &charging_status, sizeof(charging_status));
+    int err = bt_gatt_notify(conn, &settings_service.attrs[6], &charging_status, sizeof(charging_status));
     if (err) {
         LOG_WRN("Charging status notify failed: %d", err);
         return err;
@@ -554,17 +554,17 @@ K_WORK_DELAYABLE_DEFINE(battery_work, broadcast_battery_level);
 
 void broadcast_battery_level(struct k_work *work_item)
 {
-    (void)work_item;
+    (void) work_item;
     uint16_t battery_millivolt;
-    uint32_t next_refresh_interval =
-        (is_connected && current_connection != NULL)
-            ? BATTERY_REFRESH_INTERVAL_CONNECTED
-            : BATTERY_REFRESH_INTERVAL_DISCONNECTED;
+    uint32_t next_refresh_interval = (is_connected && current_connection != NULL)
+                                         ? BATTERY_REFRESH_INTERVAL_CONNECTED
+                                         : BATTERY_REFRESH_INTERVAL_DISCONNECTED;
 
     if (battery_get_millivolt(&battery_millivolt) == 0 &&
         battery_get_percentage(&battery_percentage, battery_millivolt) == 0) {
 
-        LOG_PRINTK("Battery at %d mV (capacity %d%%)\n", battery_millivolt, battery_percentage);
+        /* F7: demote from LOG_PRINTK to LOG_DBG to reduce serial I/O overhead */
+        LOG_DBG("Battery at %d mV (capacity %d%%)", battery_millivolt, battery_percentage);
 
         if (is_connected && current_connection != NULL) {
             if (storage_transfer_active()) {
@@ -606,14 +606,22 @@ static void _transport_connected(struct bt_conn *conn, uint8_t err)
     err = bt_conn_get_info(conn, &info);
     if (err) {
         LOG_ERR("Failed to get connection info (err %d)", err);
-        bt_conn_unref(conn);
         return;
     }
 
     LOG_INF("bluetooth activated");
+
+    /* F3: protect current_connection; unref existing handle on double-connect */
+    k_mutex_lock(&conn_mutex, K_FOREVER);
+    if (current_connection != NULL) {
+        LOG_WRN("Double-connect: unreffing stale connection handle");
+        bt_conn_unref(current_connection);
+        current_connection = NULL;
+    }
     current_connection = bt_conn_ref(conn);
     uint16_t mtu = bt_gatt_get_mtu(conn);
     current_mtu = mtu;
+    k_mutex_unlock(&conn_mutex);
 
     LOG_INF("Transport connected");
 
@@ -630,17 +638,10 @@ static void _transport_connected(struct bt_conn *conn, uint8_t err)
     // Request aggressive connection params for higher BLE sync throughput.
     update_conn_params(current_connection);
 
-        // Delay a bit before PHY request to avoid early HCI race on some phones.
-        k_sleep(K_MSEC(300));
-
-    // Initiate PHY, Data Length, and MTU updates
-    update_phy(current_connection);
-
-    // Add a delay before data length and MTU updates as per Nordic example
-    k_sleep(K_MSEC(1000));
-    update_data_length(current_connection);
-    update_mtu(current_connection);
-    schedule_mtu_recheck();
+    /* F2: schedule PHY/DL/MTU settle sequence on the system workqueue with a
+     * 300 ms delay instead of blocking the BT RX thread with k_sleep().
+     * Blocking here causes supervision timeouts on some phones. */
+    k_work_reschedule(&ble_settle_work, K_MSEC(300));
 
     is_connected = true;
 
@@ -652,6 +653,38 @@ static void _transport_connected(struct bt_conn *conn, uint8_t err)
 #ifdef CONFIG_OMI_ENABLE_OFFLINE_STORAGE
     sd_notify_ble_state(true);
 #endif
+}
+
+/* F2: BT settle work handler — runs on system workqueue, not BT RX thread */
+static void ble_settle_work_handler(struct k_work *work)
+{
+    ARG_UNUSED(work);
+
+    k_mutex_lock(&conn_mutex, K_FOREVER);
+    struct bt_conn *conn = current_connection;
+    if (conn) {
+        conn = bt_conn_ref(conn);
+    }
+    k_mutex_unlock(&conn_mutex);
+
+    if (!conn) {
+        LOG_INF("BLE settle: connection gone before settle work ran");
+        return;
+    }
+
+    /* PHY update first (300 ms already elapsed since connect) */
+    update_phy(conn);
+
+    /* 1000 ms settle between PHY and DL/MTU — use another delayed work.
+     * We re-use mtu_recheck_work scheduling; instead run DL+MTU directly
+     * after a k_sleep here since we are on the cooperative system wq. */
+    k_sleep(K_MSEC(1000));
+
+    update_data_length(conn);
+    update_mtu(conn);
+    schedule_mtu_recheck();
+
+    bt_conn_unref(conn);
 }
 
 // Number of BLE TX slots reserved for non-audio notifications (battery, status, diagnostics).
@@ -668,7 +701,10 @@ K_SEM_DEFINE(audio_tx_sem,
 static void _transport_disconnected(struct bt_conn *conn, uint8_t err)
 {
     k_work_cancel_delayable(&mtu_recheck_work);
+    /* F2: also cancel the settle work so it doesn't run after disconnect */
+    k_work_cancel_delayable(&ble_settle_work);
     mtu_recheck_attempts = 0;
+    le_param_retry_count = 0; /* F6f: reset retry counter on disconnect */
 
     is_connected = false;
 
@@ -684,11 +720,14 @@ static void _transport_disconnected(struct bt_conn *conn, uint8_t err)
 
     LOG_INF("Transport disconnected");
 
+    /* F3: protect current_connection with mutex */
+    k_mutex_lock(&conn_mutex, K_FOREVER);
     if (current_connection != NULL) {
         bt_conn_unref(current_connection);
         current_connection = NULL;
     }
     current_mtu = 0;
+    k_mutex_unlock(&conn_mutex);
     charging_status_last_notified = -1;
 
     // Reset the audio TX throttle semaphore so the pusher thread is not
@@ -707,6 +746,10 @@ static bool _le_param_req(struct bt_conn *conn, struct bt_le_conn_param *param)
     return true;
 }
 
+/* F6f: cap param re-requests to prevent infinite request storm */
+#define LE_PARAM_RETRY_MAX 3
+static uint8_t le_param_retry_count = 0;
+
 static void _le_param_updated(struct bt_conn *conn, uint16_t interval, uint16_t latency, uint16_t timeout)
 {
     double connection_interval = interval * 1.25; // in ms
@@ -716,9 +759,22 @@ static void _le_param_updated(struct bt_conn *conn, uint16_t interval, uint16_t 
             latency,
             supervision_timeout);
 
-    if (interval > 24) {
-        LOG_WRN("Connection interval still high (%u units). Re-requesting preferred params.", interval);
+    if (interval <= 24) {
+        /* Params accepted — reset retry counter */
+        le_param_retry_count = 0;
+        return;
+    }
+
+    /* F6f: only re-request if under the retry cap */
+    if (le_param_retry_count < LE_PARAM_RETRY_MAX) {
+        le_param_retry_count++;
+        LOG_WRN("Connection interval still high (%u units). Re-requesting preferred params (attempt %u/%u).",
+                interval,
+                le_param_retry_count,
+                LE_PARAM_RETRY_MAX);
         update_conn_params(conn);
+    } else {
+        LOG_WRN("Connection interval still high (%u units) after %u retries; giving up.", interval, LE_PARAM_RETRY_MAX);
     }
 }
 
@@ -764,12 +820,12 @@ static struct bt_conn_cb _callback_references = {
 
 // --- Update Request Functions ---
 
-#define PHY_UPDATE_RETRY_COUNT      3
-#define PHY_UPDATE_RETRY_DELAY_MS   150
-#define MTU_UPDATE_RETRY_COUNT      3
-#define MTU_UPDATE_RETRY_DELAY_MS   120
-#define CONN_PARAM_RETRY_COUNT      3
-#define CONN_PARAM_RETRY_DELAY_MS   300
+#define PHY_UPDATE_RETRY_COUNT 3
+#define PHY_UPDATE_RETRY_DELAY_MS 150
+#define MTU_UPDATE_RETRY_COUNT 3
+#define MTU_UPDATE_RETRY_DELAY_MS 120
+#define CONN_PARAM_RETRY_COUNT 3
+#define CONN_PARAM_RETRY_DELAY_MS 300
 
 static void update_conn_params(struct bt_conn *conn)
 {
@@ -789,10 +845,7 @@ static void update_conn_params(struct bt_conn *conn)
         }
 
         if (attempt < CONN_PARAM_RETRY_COUNT) {
-            LOG_WRN("bt_conn_le_param_update() failed (err %d), retry %d/%d",
-                    err,
-                    attempt,
-                    CONN_PARAM_RETRY_COUNT);
+            LOG_WRN("bt_conn_le_param_update() failed (err %d), retry %d/%d", err, attempt, CONN_PARAM_RETRY_COUNT);
             k_sleep(K_MSEC(CONN_PARAM_RETRY_DELAY_MS));
         }
     }
@@ -821,17 +874,12 @@ static void update_phy(struct bt_conn *conn)
         }
 
         if (attempt < PHY_UPDATE_RETRY_COUNT) {
-            LOG_WRN("bt_conn_le_phy_update() failed (err %d), retry %d/%d",
-                    err,
-                    attempt,
-                    PHY_UPDATE_RETRY_COUNT);
+            LOG_WRN("bt_conn_le_phy_update() failed (err %d), retry %d/%d", err, attempt, PHY_UPDATE_RETRY_COUNT);
             k_sleep(K_MSEC(PHY_UPDATE_RETRY_DELAY_MS));
         }
     }
 
-    LOG_ERR("bt_conn_le_phy_update() failed after %d retries (last err %d)",
-            PHY_UPDATE_RETRY_COUNT,
-            err);
+    LOG_ERR("bt_conn_le_phy_update() failed after %d retries (last err %d)", PHY_UPDATE_RETRY_COUNT, err);
 }
 
 static void update_data_length(struct bt_conn *conn)
@@ -862,7 +910,13 @@ static void mtu_recheck_work_handler(struct k_work *work)
 {
     ARG_UNUSED(work);
 
+    /* F3: ref under mutex */
+    k_mutex_lock(&conn_mutex, K_FOREVER);
     struct bt_conn *conn = current_connection;
+    if (conn) {
+        conn = bt_conn_ref(conn);
+    }
+    k_mutex_unlock(&conn_mutex);
     if (!conn) {
         mtu_recheck_attempts = 0;
         return;
@@ -873,19 +927,18 @@ static void mtu_recheck_work_handler(struct k_work *work)
     if (mtu > 23) {
         LOG_INF("MTU recheck success: negotiated MTU is now %u (payload %u)", mtu, mtu - 3);
         mtu_recheck_attempts = 0;
+        bt_conn_unref(conn);
         return;
     }
 
     mtu_recheck_attempts++;
-    LOG_WRN("MTU still %u, re-requesting exchange (%u/%u)",
-            mtu,
-            mtu_recheck_attempts,
-            MTU_RECHECK_MAX_ATTEMPTS);
+    LOG_WRN("MTU still %u, re-requesting exchange (%u/%u)", mtu, mtu_recheck_attempts, MTU_RECHECK_MAX_ATTEMPTS);
     update_mtu(conn);
 
     if (mtu_recheck_attempts < MTU_RECHECK_MAX_ATTEMPTS) {
         schedule_mtu_recheck();
     }
+    bt_conn_unref(conn);
 }
 
 static void update_mtu(struct bt_conn *conn)
@@ -909,10 +962,7 @@ static void update_mtu(struct bt_conn *conn)
         }
 
         if ((err == -EBUSY || err == -EAGAIN) && attempt < MTU_UPDATE_RETRY_COUNT) {
-            LOG_WRN("bt_gatt_exchange_mtu() busy (err %d), retry %d/%d",
-                    err,
-                    attempt,
-                    MTU_UPDATE_RETRY_COUNT);
+            LOG_WRN("bt_gatt_exchange_mtu() busy (err %d), retry %d/%d", err, attempt, MTU_UPDATE_RETRY_COUNT);
             k_sleep(K_MSEC(MTU_UPDATE_RETRY_DELAY_MS));
             continue;
         }
@@ -941,8 +991,8 @@ static void log_local_ble_addresses(void)
         char addr[BT_ADDR_LE_STR_LEN];
 
         bt_addr_le_to_str(&addrs[i], addr, sizeof(addr));
-        LOG_INF("BLE identity[%u]: %s", (unsigned int)i, addr);
-        printk("BLE_ADDR[%u]: %s\n", (unsigned int)i, addr);
+        LOG_INF("BLE identity[%u]: %s", (unsigned int) i, addr);
+        printk("BLE_ADDR[%u]: %s\n", (unsigned int) i, addr);
     }
 }
 
@@ -1136,23 +1186,25 @@ bool write_to_storage(void)
     uint8_t *buffer = tx_buffer + 2;
     uint8_t packet_size = (uint8_t) (tx_buffer_size + OPUS_PREFIX_LENGTH);
 
-    // buffer_offset = buffer_offset+amount_to_fill;
-    // check if adding the new packet will cause a overflow
+    /* F4: fix flush boundary so the buffer restarts cleanly (offset=0) after
+     * a flush, preventing partially-stale storage_temp_data from being mixed
+     * with the next packet and producing garbled Opus frames. */
     if (buffer_offset + packet_size > MAX_WRITE_SIZE - 1) {
-
-        storage_temp_data[buffer_offset] = tx_buffer_size;
+        /* Flush the full buffer as-is (pad byte already accounted for). */
         uint8_t *write_ptr = storage_temp_data;
         write_to_file(write_ptr, MAX_WRITE_SIZE);
 
-        buffer_offset = packet_size;
-        storage_temp_data[0] = tx_buffer_size;
-        memcpy(storage_temp_data + 1, buffer, tx_buffer_size);
-
-    } else if (buffer_offset + packet_size == MAX_WRITE_SIZE - 1) {
-        // exact frame needed
+        /* Restart cleanly: place the pending packet at offset 0. */
+        buffer_offset = 0;
         storage_temp_data[buffer_offset] = tx_buffer_size;
         memcpy(storage_temp_data + buffer_offset + 1, buffer, tx_buffer_size);
-        buffer_offset = 0;
+        buffer_offset += packet_size;
+
+    } else if (buffer_offset + packet_size == MAX_WRITE_SIZE - 1) {
+        /* Exact fill: write packet then flush. */
+        storage_temp_data[buffer_offset] = tx_buffer_size;
+        memcpy(storage_temp_data + buffer_offset + 1, buffer, tx_buffer_size);
+        buffer_offset = 0; /* Reset so next packet starts clean. */
         uint8_t *write_ptr = (uint8_t *) storage_temp_data;
         write_to_file(write_ptr, MAX_WRITE_SIZE);
     } else {
@@ -1216,10 +1268,15 @@ void pusher(void)
         }
 
         while (read_from_tx_queue()) {
+            /* F3: take ref under mutex to prevent use-after-free vs disconnect cb */
+            k_mutex_lock(&conn_mutex, K_FOREVER);
             struct bt_conn *conn = current_connection;
             bool is_subscribed = false;
             if (conn) {
                 conn = bt_conn_ref(conn);
+            }
+            k_mutex_unlock(&conn_mutex);
+            if (conn) {
                 if (current_mtu >= MINIMAL_PACKET_SIZE) {
                     is_subscribed = bt_gatt_is_subscribed(conn, &audio_service.attrs[1], BT_GATT_CCC_NOTIFY);
                 }
