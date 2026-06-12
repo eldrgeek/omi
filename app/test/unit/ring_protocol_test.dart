@@ -311,6 +311,67 @@ void main() {
     });
   });
 
+  // -------------------------------------------------------------------------
+  // A5: bounded reassembler buffer — overflow throws and resets
+  // -------------------------------------------------------------------------
+  group('RingRecordReassembler: bounded buffer overflow (A5)', () {
+    test('appending exactly at the limit is accepted', () {
+      final r = RingRecordReassembler();
+      // Fill to exactly maxBufferBytes with one large chunk
+      final bytes = List<int>.filled(RingRecordReassembler.maxBufferBytes, 0x00);
+      expect(() => r.append(bytes), returnsNormally);
+    });
+
+    test('appending one byte beyond the limit throws StateError', () {
+      final r = RingRecordReassembler();
+      final bytes = List<int>.filled(RingRecordReassembler.maxBufferBytes + 1, 0xAA);
+      expect(() => r.append(bytes), throwsA(isA<StateError>()));
+    });
+
+    test('buffer is cleared after overflow (reset guard)', () {
+      final r = RingRecordReassembler();
+      // Partially fill the buffer
+      r.append(List<int>.filled(100, 0x01));
+      expect(r.pendingBytes, 100);
+
+      // Trigger overflow
+      final overflow = List<int>.filled(RingRecordReassembler.maxBufferBytes, 0xAA);
+      expect(() => r.append(overflow), throwsStateError);
+
+      // Buffer must be empty after the throw
+      expect(r.pendingBytes, 0, reason: 'buffer must be reset so the reassembler can recover');
+    });
+
+    test('two-step overflow: sum of prior + new exceeds limit', () {
+      final r = RingRecordReassembler();
+      // First chunk: 1 record worth (444 bytes)
+      r.append(List<int>.filled(RingProtocol.recordSize, 0x00));
+
+      // Second chunk: enough to push past the limit
+      final remaining = RingRecordReassembler.maxBufferBytes - RingProtocol.recordSize;
+      final overflow = List<int>.filled(remaining + 1, 0xBB);
+      expect(() => r.append(overflow), throwsStateError);
+      expect(r.pendingBytes, 0);
+    });
+
+    test('reassembler recovers after overflow: new valid data is accepted', () {
+      final r = RingRecordReassembler();
+
+      // Trigger overflow
+      try {
+        r.append(List<int>.filled(RingRecordReassembler.maxBufferBytes + 1, 0xFF));
+      } on StateError {
+        // expected
+      }
+      expect(r.pendingBytes, 0);
+
+      // After reset, normal data should work again
+      final validChunk = List<int>.filled(10, 0x01);
+      expect(() => r.append(validChunk), returnsNormally);
+      expect(r.pendingBytes, 10);
+    });
+  });
+
   group('end-to-end: NOTIFY_DATA reassembly + record decode', () {
     test('reconstructs a record split across two NOTIFY_DATA chunks and decodes audio', () {
       // Construct one record: ts=0xDEADBEEF, then two 80B opus-like frames.

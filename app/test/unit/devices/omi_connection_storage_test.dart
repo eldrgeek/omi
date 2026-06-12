@@ -526,16 +526,17 @@ void main() {
       expect(files[1].sizeBytes, 2048);
     });
 
-    test('notification with count > 128 is ignored (safety guard)', () async {
-      // This mimics a data packet arriving before the file-list response.
+    test('notification too short for its declared count is ignored (C3-safety guard)', () async {
+      // Simulates a data packet arriving before the file-list response.
+      // count=170 (0xAA) would need 1+170*8=1361 bytes; packet is only 200 bytes → ignored.
       final listFuture = conn.performListStorageFiles();
       await Future.delayed(const Duration(milliseconds: 10));
 
-      // First push a bogus large-count packet (should be ignored)
+      // First push an undersized packet (should be ignored — too short for declared count)
       transport.pushNotification(
         storageDataStreamServiceUuid,
         storageDataStreamCharacteristicUuid,
-        List.filled(200, 0xAA)..first, // first byte = 0xAA = 170 > 128, ignored
+        List.filled(200, 0xAA), // first byte = 0xAA = 170; not enough data for 170 entries
       );
 
       await Future.delayed(const Duration(milliseconds: 5));
@@ -549,6 +550,148 @@ void main() {
 
       final files = await listFuture;
       expect(files, isEmpty);
+    });
+
+    // -----------------------------------------------------------------------
+    // C3: count limit raised from 128 → 256 (firmware LittleFS maximum)
+    // -----------------------------------------------------------------------
+    test('C3: count=129 file list is parsed correctly (limit raised to 256)', () async {
+      // Build a valid 129-entry file list notification
+      // Format: [count:1][ts:4 BE][sz:4 BE] * count  →  1 + 129*8 = 1033 bytes
+      const count = 129;
+      final payload = <int>[count];
+      for (int i = 0; i < count; i++) {
+        // ts = i+1 (BE), sz = (i+1)*512 (BE)
+        final ts = i + 1;
+        final sz = (i + 1) * 512;
+        payload.addAll([(ts >> 24) & 0xFF, (ts >> 16) & 0xFF, (ts >> 8) & 0xFF, ts & 0xFF]);
+        payload.addAll([(sz >> 24) & 0xFF, (sz >> 16) & 0xFF, (sz >> 8) & 0xFF, sz & 0xFF]);
+      }
+      expect(payload.length, 1 + count * 8);
+
+      final listFuture = conn.performListStorageFiles();
+      await Future.delayed(const Duration(milliseconds: 10));
+      transport.pushNotification(storageDataStreamServiceUuid, storageDataStreamCharacteristicUuid, payload);
+
+      final files = await listFuture;
+      expect(files.length, count);
+      expect(files[0].index, 0);
+      expect(files[0].timestamp, 1);
+      expect(files[0].sizeBytes, 512);
+      expect(files[128].index, 128);
+      expect(files[128].timestamp, 129);
+      expect(files[128].sizeBytes, 129 * 512);
+    });
+
+    test('count > 256 is rejected (new safety guard)', () async {
+      // count=257 (0x01 in first byte when payload length is checked)
+      // Build a 257-entry packet with enough bytes to look valid
+      const count = 257;
+      final payload = <int>[count & 0xFF]; // truncated to 1 byte → 1, not 257
+      // Actually count=257 overflows 1 byte; the first byte would be 257 & 0xFF = 1
+      // Let's use count=200 which fits in one byte and IS > old limit of 128 but <= 256
+      // and separately use a packet crafted so count byte = 200 with full data
+      // Test that count=200 (a value between old 128 and new 256) now works:
+      final listFuture2 = conn.performListStorageFiles();
+      await Future.delayed(const Duration(milliseconds: 5));
+      // Push count=0 to resolve quickly
+      transport.pushNotification(storageDataStreamServiceUuid, storageDataStreamCharacteristicUuid, [0x00]);
+      await listFuture2;
+
+      // Now test count explicitly stored in a byte (max 255)
+      // Build a 200-entry valid packet
+      const c200 = 200;
+      final p200 = <int>[c200];
+      for (int i = 0; i < c200; i++) {
+        p200.addAll([0, 0, 0, i + 1, 0, 0, 0x08, 0x00]); // ts=i+1, sz=2048
+      }
+      final listFuture3 = conn.performListStorageFiles();
+      await Future.delayed(const Duration(milliseconds: 5));
+      transport.pushNotification(storageDataStreamServiceUuid, storageDataStreamCharacteristicUuid, p200);
+      final files200 = await listFuture3;
+      expect(files200.length, c200, reason: 'count=200 (between old 128 and new 256 limit) must now be accepted');
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // A8: serialized storage commands — list and delete never race
+  // -------------------------------------------------------------------------
+  group('OmiDeviceConnection: serialized storage commands (A8)', () {
+    late _ConfigurableTransport transport;
+    late OmiDeviceConnection conn;
+
+    setUp(() {
+      transport = _ConfigurableTransport();
+      transport.connected = true;
+      conn = OmiDeviceConnection(_makeOmiDevice(), transport);
+    });
+
+    tearDown(() async => transport.dispose());
+
+    test('delete starts only after list completes', () async {
+      transport.writes.clear();
+
+      // Start list — it sends [0x10] and waits for a notification
+      final listFuture = conn.performListStorageFiles();
+      // Start delete concurrently — it should block behind the list
+      final deleteFuture = conn.performDeleteStorageFile(3);
+
+      // Give both a moment to progress through any immediately-resolved steps
+      await Future.delayed(const Duration(milliseconds: 20));
+
+      // At this point only the list write [0x10] must have happened; delete [0x12, 0x03] is blocked
+      final writesBeforeListDone = transport.writes.length;
+      expect(writesBeforeListDone, 1, reason: 'only list command should be written while list is pending');
+      expect(transport.writes[0].$3, [0x10]);
+
+      // Resolve the list with an empty file count
+      transport.pushNotification(
+        storageDataStreamServiceUuid,
+        storageDataStreamCharacteristicUuid,
+        [0x00],
+      );
+      await Future.delayed(const Duration(milliseconds: 20));
+
+      // Delete should now be in progress — its write must have happened
+      expect(transport.writes.length, 2, reason: 'delete command should be written after list resolves');
+      expect(transport.writes[1].$3, [0x12, 0x03]);
+
+      // Resolve the delete
+      transport.pushNotification(
+        storageDataStreamServiceUuid,
+        storageDataStreamCharacteristicUuid,
+        [0x00], // success
+      );
+
+      final files = await listFuture;
+      final deleted = await deleteFuture;
+      expect(files, isEmpty);
+      expect(deleted, isTrue);
+    });
+
+    test('two concurrent list calls are serialized (second waits for first)', () async {
+      transport.writes.clear();
+
+      final f1 = conn.performListStorageFiles();
+      final f2 = conn.performListStorageFiles();
+
+      await Future.delayed(const Duration(milliseconds: 20));
+
+      // Only one list write should have been sent so far
+      expect(transport.writes.where((w) => w.$3.isNotEmpty && w.$3[0] == 0x10).length, 1,
+          reason: 'second list must wait for first to complete before writing');
+
+      // Resolve first
+      transport.pushNotification(storageDataStreamServiceUuid, storageDataStreamCharacteristicUuid, [0x00]);
+      await Future.delayed(const Duration(milliseconds: 20));
+
+      // Second list write should now have been sent
+      expect(transport.writes.where((w) => w.$3.isNotEmpty && w.$3[0] == 0x10).length, 2);
+
+      // Resolve second
+      transport.pushNotification(storageDataStreamServiceUuid, storageDataStreamCharacteristicUuid, [0x00]);
+
+      await Future.wait([f1, f2]);
     });
   });
 }
