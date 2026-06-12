@@ -22,6 +22,16 @@ class OmiDeviceConnection extends DeviceConnection {
   static const String featuresServiceUuid = '19b10020-e8f2-537e-4f6c-d104768a1214';
   static const String featuresCharacteristicUuid = '19b10021-e8f2-537e-4f6c-d104768a1214';
 
+  /// Serializes storage commands so list and delete operations don't race on
+  /// the same characteristic stream.
+  Future<void> _storageCommandLast = Future.value();
+
+  Future<T> _storageCommand<T>(Future<T> Function() fn) {
+    final next = _storageCommandLast.then((_) => fn());
+    _storageCommandLast = next.then((_) {}, onError: (_) {});
+    return next;
+  }
+
   OmiDeviceConnection(super.device, super.transport);
 
   get deviceId => device.id;
@@ -243,7 +253,11 @@ class OmiDeviceConnection extends DeviceConnection {
   /// Response format: [count:1][ts1:4 BE][sz1:4 BE][ts2:4 BE][sz2:4 BE]...
   /// Caller is responsible for sending STOP command beforehand and retries.
   @override
-  Future<List<StorageFileInfo>> performListStorageFiles() async {
+  Future<List<StorageFileInfo>> performListStorageFiles() {
+    return _storageCommand(() => _performListStorageFilesImpl());
+  }
+
+  Future<List<StorageFileInfo>> _performListStorageFilesImpl() async {
     try {
       final completer = Completer<List<StorageFileInfo>>();
       StreamSubscription? sub;
@@ -266,8 +280,9 @@ class OmiDeviceConnection extends DeviceConnection {
           return;
         }
 
-        // Validate this looks like a file list response (not a data packet or status byte)
-        if (value.length >= expectedLen && count > 0 && count <= 128) {
+        // Validate this looks like a file list response (not a data packet or status byte).
+        // Limit raised to 256 to match firmware LittleFS maximum.
+        if (value.length >= expectedLen && count > 0 && count <= 256) {
           List<StorageFileInfo> files = [];
           for (int i = 0; i < count; i++) {
             int base = 1 + i * 8;
@@ -303,7 +318,11 @@ class OmiDeviceConnection extends DeviceConnection {
   }
 
   @override
-  Future<bool> performDeleteStorageFile(int fileIndex) async {
+  Future<bool> performDeleteStorageFile(int fileIndex) {
+    return _storageCommand(() => _performDeleteStorageFileImpl(fileIndex));
+  }
+
+  Future<bool> _performDeleteStorageFileImpl(int fileIndex) async {
     try {
       final completer = Completer<bool>();
 

@@ -148,9 +148,9 @@ class NativeBleTransport extends DeviceTransport {
     return _streamControllers[key]!.stream;
   }
 
-  void _subscribeCharacteristic(String serviceUuid, String characteristicUuid) {
+  Future<void> _subscribeCharacteristic(String serviceUuid, String characteristicUuid) async {
     try {
-      _hostApi.subscribeCharacteristic(_peripheralUuid, serviceUuid, characteristicUuid);
+      await _hostApi.subscribeCharacteristic(_peripheralUuid, serviceUuid, characteristicUuid);
     } catch (e) {
       Logger.debug('[NativeBleTransport] Failed to subscribe $serviceUuid:$characteristicUuid: $e');
     }
@@ -267,25 +267,28 @@ class NativeBleTransport extends DeviceTransport {
   void _resubscribeAfterReconnect(List<BleService> services) {
     if (_isResubscribing) return;
     _isResubscribing = true;
+    _resubscribeAsync(services).whenComplete(() => _isResubscribing = false);
+  }
 
+  Future<void> _resubscribeAsync(List<BleService> services) async {
     try {
       _services = services;
 
-      // Re-create stream controllers and re-subscribe to previously active characteristics
+      // Re-create stream controllers and await all re-subscriptions before emitting connected.
+      final futures = <Future<void>>[];
       for (final key in _activeSubscriptionKeys) {
         final parts = key.split(':');
         if (parts.length == 2) {
           _streamControllers[key] = StreamController<List<int>>.broadcast();
-          _subscribeCharacteristic(parts[0], parts[1]);
+          futures.add(_subscribeCharacteristic(parts[0], parts[1]));
         }
       }
+      await Future.wait(futures);
 
       _updateState(DeviceTransportState.connected);
     } catch (e) {
       Logger.debug('[NativeBleTransport] Failed to re-subscribe after reconnect: $e');
       _updateState(DeviceTransportState.disconnected);
-    } finally {
-      _isResubscribing = false;
     }
   }
 

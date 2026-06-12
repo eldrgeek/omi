@@ -133,8 +133,12 @@ class PureSocket implements IPureSocket {
   Future disconnect() async {
     DebugLogManager.logEvent('pure_socket_disconnecting', {'url': url, 'current_status': _status.toString()});
     if (_status == PureSocketStatus.connected) {
-      // Warn: should not use await cause dead end by socket closed.
-      _channel?.sink.close(socket_channel_status.normalClosure);
+      try {
+        await _channel?.sink.close(socket_channel_status.normalClosure).timeout(
+              const Duration(seconds: 2),
+              onTimeout: () {},
+            );
+      } catch (_) {}
     }
     _status = PureSocketStatus.disconnected;
     Logger.debug("[Socket] disconnect");

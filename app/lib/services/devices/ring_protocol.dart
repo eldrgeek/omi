@@ -165,9 +165,20 @@ class ReadBeginNotification {
 /// [append] for each NOTIFY_DATA payload (with the 0x03 opcode already
 /// stripped); call [drainRecords] to pull complete records.
 class RingRecordReassembler {
+  /// Maximum bytes retained: 64 complete records. Excess triggers a reset to
+  /// prevent unbounded growth on firmware bugs or BLE framing errors.
+  static const int maxBufferBytes = 64 * RingProtocol.recordSize;
+
   final List<int> _buffer = [];
 
   void append(List<int> bytes) {
+    if (_buffer.length + bytes.length > maxBufferBytes) {
+      _buffer.clear();
+      throw StateError(
+        'RingRecordReassembler: buffer overflow (${_buffer.length + bytes.length} > $maxBufferBytes). '
+        'Buffer reset — firmware framing error or BLE stream corruption.',
+      );
+    }
     _buffer.addAll(bytes);
   }
 
