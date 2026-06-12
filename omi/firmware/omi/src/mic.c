@@ -38,6 +38,8 @@ K_MEM_SLAB_DEFINE_STATIC(mem_slab, MAX_BLOCK_SIZE, BLOCK_COUNT, 4);
 static const struct device *dmic_dev;
 static volatile mix_handler callback_func = NULL;
 static volatile bool mic_running = false;
+/* F6e: cooperative exit flag — set to true to request the mic thread to exit */
+static volatile bool mic_thread_exit = false;
 
 #define MAX_FRAMES (MAX_SAMPLE_RATE / 10)
 static int16_t mono_buffer[MAX_FRAMES];
@@ -88,23 +90,28 @@ static void mic_thread_function(void *p1, void *p2, void *p3)
     ARG_UNUSED(p2);
     ARG_UNUSED(p3);
 
-    while (true) {
+    /* F6e: check cooperative exit flag each iteration */
+    while (!mic_thread_exit) {
         if (mic_running) {
             void *buffer;
             uint32_t size;
-    
+
             int ret = dmic_read(dmic_dev, 0, &buffer, &size, READ_TIMEOUT);
             if (ret < 0) {
+                if (mic_thread_exit) {
+                    break;
+                }
                 LOG_ERR("Read failed: %d", ret);
                 continue;
             }
-    
+
             LOG_DBG("Got buffer %p of %u bytes", buffer, size);
             process_audio_buffer(buffer, size);
         } else {
             k_sleep(K_MSEC(100));
         }
     }
+    LOG_INF("mic thread exiting cooperatively");
 }
 
 #define MIC_THREAD_STACK_SIZE 2048
@@ -219,12 +226,20 @@ bool mic_is_running()
 void mic_off()
 {
     if (mic_running) {
-        mic_running = false;
-        k_thread_abort(mic_thread_id);
-
+        /* F6e: stop DMIC first so dmic_read() unblocks, then signal cooperative exit.
+         * k_thread_abort() is unsafe if the thread holds kernel resources. */
         int ret = dmic_trigger(dmic_dev, DMIC_TRIGGER_STOP);
         if (ret < 0) {
             LOG_ERR("STOP trigger failed: %d", ret);
+        }
+        mic_running = false;
+        mic_thread_exit = true;
+
+        /* Give the thread READ_TIMEOUT + margin to exit cleanly before aborting */
+        int join_ret = k_thread_join(mic_thread_id, K_MSEC(READ_TIMEOUT + 200));
+        if (join_ret != 0) {
+            LOG_WRN("mic thread did not exit cleanly (%d), aborting", join_ret);
+            k_thread_abort(mic_thread_id);
         }
 
         LOG_INF("Microphone stopped");

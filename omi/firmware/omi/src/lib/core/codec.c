@@ -1,5 +1,6 @@
 #include "codec.h"
 
+#include <string.h>
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/sys/ring_buffer.h>
@@ -75,7 +76,13 @@ void codec_entry()
 
         while (ring_buf_size_get(&codec_ring_buf) >= CODEC_PACKAGE_SAMPLES * 2) {
             // Read package
-            ring_buf_get(&codec_ring_buf, (uint8_t *) codec_input_samples, CODEC_PACKAGE_SAMPLES * 2);
+            /* F6d: check ring_buf_get return; skip frame on underrun */
+            uint32_t got = ring_buf_get(&codec_ring_buf, (uint8_t *) codec_input_samples, CODEC_PACKAGE_SAMPLES * 2);
+            if (got < CODEC_PACKAGE_SAMPLES * 2) {
+                LOG_WRN("codec ring underrun: got %u expected %u", got, CODEC_PACKAGE_SAMPLES * 2);
+                /* Zero-fill remainder to avoid encoding garbage */
+                memset((uint8_t *) codec_input_samples + got, 0, CODEC_PACKAGE_SAMPLES * 2 - got);
+            }
 
             // Run Codec
             output_size = execute_codec();
