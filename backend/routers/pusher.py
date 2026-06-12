@@ -128,12 +128,21 @@ async def _process_conversation_task(
             # pool would risk deadlock if that pool fills with coordinators. The default
             # executor is unbounded so coordinators can't starve children.
             # contextvars.copy_context() carries BYOK keys into the worker thread.
+            # B3: wrap with asyncio.wait_for so a runaway conversation pipeline cannot
+            # stall this WebSocket handler indefinitely (e.g. Calendar/LLM API hang).
+            # 600 s is generous — covers even the slowest multi-app processing.
             loop = asyncio.get_running_loop()
             ctx = contextvars.copy_context()
-            conversation = await loop.run_in_executor(
-                None, lambda: ctx.run(process_conversation, uid, language, conversation)
+            conversation = await asyncio.wait_for(
+                loop.run_in_executor(None, lambda: ctx.run(process_conversation, uid, language, conversation)),
+                timeout=600.0,
             )
             messages = await trigger_external_integrations(uid, conversation)
+        except asyncio.TimeoutError:
+            logger.error(f"Timeout (600s) processing conversation {conversation_id} {uid} — marking discarded")
+            await run_blocking(db_executor, conversations_db.set_conversation_as_discarded, uid, conversation_id)
+            conversation.discarded = True
+            messages = []
         except Exception as e:
             logger.error(f"Error processing conversation: {e} {uid} {conversation_id}")
             await run_blocking(db_executor, conversations_db.set_conversation_as_discarded, uid, conversation.id)
@@ -216,6 +225,8 @@ async def _websocket_util_trigger(
     # An OOM kill loses ALL queued data for ALL users on the pod — dropping the oldest
     # chunk for one user is strictly better than killing the pod.
     private_cloud_queue: deque = deque(maxlen=PRIVATE_CLOUD_QUEUE_MAX_SIZE)
+    # B4.1: track how many chunks have been silently dropped so we can alert on sustained backpressure.
+    private_cloud_queue_drop_count: int = 0
     audio_bytes_event = asyncio.Event()  # Signals when items are added for instant wake
 
     async def process_private_cloud_queue():
@@ -421,6 +432,7 @@ async def _websocket_util_trigger(
         nonlocal speaker_sample_queue
         nonlocal transcript_queue
         nonlocal audio_bytes_queue
+        nonlocal private_cloud_queue_drop_count
 
         audiobuffer = bytearray()
         trigger_audiobuffer = bytearray()
@@ -452,10 +464,13 @@ async def _websocket_util_trigger(
                         and current_conversation_id != new_conversation_id
                         and len(private_cloud_sync_buffer) > 0
                     ):
+                        # B4.1: detect and count drops before appending (deque(maxlen) silently
+                        # evicts the oldest item when full — log ERROR so backpressure is visible).
                         if len(private_cloud_queue) >= PRIVATE_CLOUD_QUEUE_MAX_SIZE:
-                            logger.warning(
+                            private_cloud_queue_drop_count += 1
+                            logger.error(
                                 f"private_cloud_queue full ({len(private_cloud_queue)}/{PRIVATE_CLOUD_QUEUE_MAX_SIZE}), "
-                                f"dropping oldest chunk to prevent OOM {uid}"
+                                f"dropping oldest chunk to prevent OOM (total_drops={private_cloud_queue_drop_count}) {uid}"
                             )
                         private_cloud_queue.append(
                             {
@@ -469,7 +484,21 @@ async def _websocket_util_trigger(
                             f"Flushed private cloud buffer on conversation switch: {len(private_cloud_sync_buffer)} bytes {uid}"
                         )
                         private_cloud_sync_buffer = bytearray()
+                        # B4.2: reset chunk timing on conversation switch so the next conversation
+                        # starts with a clean timestamp — already handled here.
                         private_cloud_chunk_start_time = None
+                    # B4.2: when the same conversation_id is re-sent (reconnect), reset
+                    # private_cloud_chunk_start_time so accumulated audio timestamps are
+                    # aligned to the new segment stream rather than the pre-disconnect state.
+                    elif (
+                        private_cloud_sync_enabled
+                        and current_conversation_id
+                        and current_conversation_id == new_conversation_id
+                    ):
+                        private_cloud_chunk_start_time = None
+                        logger.info(
+                            f"Same conversation_id on reconnect ({new_conversation_id}): reset chunk timing {uid}"
+                        )
                     current_conversation_id = new_conversation_id
                     logger.info(f"Pusher received conversation_id: {current_conversation_id} {uid}")
                     continue
@@ -546,10 +575,13 @@ async def _websocket_util_trigger(
                         private_cloud_sync_buffer.extend(audio_data)
                         # Queue chunk every PRIVATE_CLOUD_CHUNK_DURATION seconds
                         if len(private_cloud_sync_buffer) >= sample_rate * 2 * PRIVATE_CLOUD_CHUNK_DURATION:
+                            # B4.1: detect and count drops before appending (deque(maxlen) silently
+                            # evicts the oldest item when full — log ERROR so backpressure is visible).
                             if len(private_cloud_queue) >= PRIVATE_CLOUD_QUEUE_MAX_SIZE:
-                                logger.warning(
+                                private_cloud_queue_drop_count += 1
+                                logger.error(
                                     f"private_cloud_queue full ({len(private_cloud_queue)}/{PRIVATE_CLOUD_QUEUE_MAX_SIZE}), "
-                                    f"dropping oldest chunk to prevent OOM {uid}"
+                                    f"dropping oldest chunk to prevent OOM (total_drops={private_cloud_queue_drop_count}) {uid}"
                                 )
                             private_cloud_queue.append(
                                 {

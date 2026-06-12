@@ -181,6 +181,24 @@ def get_conversation(uid, conversation_id):
     return conversation_data
 
 
+def get_conversation_status_fields(uid: str, conversation_id: str) -> Optional[Dict[str, Any]]:
+    """Fetch only 'finished_at' and 'status' fields for a conversation.
+
+    Uses Firestore field projection (select) to minimise read cost and bandwidth.
+    Returns None if the document does not exist.  The returned dict is *not* decrypted
+    (these two fields are never encrypted) so no decorator overhead is incurred.
+    """
+    user_ref = db.collection('users').document(uid)
+    snapshot = (
+        user_ref.collection(conversations_collection)
+        .document(conversation_id)
+        .get(field_paths=['finished_at', 'status'])
+    )
+    if not snapshot.exists:
+        return None
+    return snapshot.to_dict()
+
+
 @prepare_for_read(decrypt_func=_prepare_conversation_for_read)
 @with_photos(get_conversation_photos)
 def get_conversations(

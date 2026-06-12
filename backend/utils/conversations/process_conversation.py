@@ -783,18 +783,32 @@ def process_conversation(
     conversation = _get_conversation_obj(uid, structured, conversation)
 
     # Check for overlapping calendar events and auto-write conversation link to the event description
+    # B3: each asyncio.run() runs in an executor thread (this function is a sync coordinator).
+    # Without deadlines a stalled Calendar API call parks the thread indefinitely, blocking
+    # conversation processing for this user.  30 s is generous for an API call; the except
+    # clause logs and continues so a calendar stall never fails the conversation.
     if not discarded and conversation.started_at and conversation.finished_at and conversation.calendar_event is None:
         try:
             calendar_event = asyncio.run(
-                get_overlapping_calendar_event(
-                    uid,
-                    conversation.started_at,
-                    conversation.finished_at,
+                asyncio.wait_for(
+                    get_overlapping_calendar_event(
+                        uid,
+                        conversation.started_at,
+                        conversation.finished_at,
+                    ),
+                    timeout=30.0,
                 )
             )
             if calendar_event:
                 conversation.calendar_event = calendar_event
-                asyncio.run(write_conversation_link_to_calendar_event(uid, calendar_event.event_id, conversation.id))
+                asyncio.run(
+                    asyncio.wait_for(
+                        write_conversation_link_to_calendar_event(uid, calendar_event.event_id, conversation.id),
+                        timeout=30.0,
+                    )
+                )
+        except asyncio.TimeoutError:
+            logger.error(f"Timeout during calendar event linking for conversation {conversation.id} {uid}")
         except Exception as e:
             logger.error(f"Error during calendar event linking: {e}")
             pass
@@ -890,7 +904,18 @@ def process_conversation(
     if not is_reprocess:
 
         def _run_webhook():
-            asyncio.run(conversation_created_webhook(uid, conversation))
+            # B3: wrap with a timeout so a stalled webhook cannot park this executor thread.
+            try:
+                asyncio.run(
+                    asyncio.wait_for(
+                        conversation_created_webhook(uid, conversation),
+                        timeout=30.0,
+                    )
+                )
+            except asyncio.TimeoutError:
+                logger.error(f"Timeout in conversation_created_webhook for {conversation.id} {uid}")
+            except Exception as e:
+                logger.error(f"Error in conversation_created_webhook: {e} {uid}")
 
         submit_with_context(postprocess_executor, _run_webhook)
         submit_with_context(postprocess_executor, update_personas_async, uid)

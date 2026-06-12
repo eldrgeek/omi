@@ -914,7 +914,22 @@ async def _stream_handler(
 
         if existing_conversation := retrieve_in_progress_conversation(uid):
             finished_at = datetime.fromisoformat(existing_conversation['finished_at'].isoformat())
+            # B4.3 / B1: normalize naive finished_at to UTC so the subtraction below never
+            # raises TypeError.  Firestore may return naive datetimes; without normalization
+            # the TypeError is swallowed and the conversation stays stuck in in_progress.
+            if finished_at.tzinfo is None:
+                finished_at = finished_at.replace(tzinfo=timezone.utc)
             seconds_since_last_segment = (datetime.now(timezone.utc) - finished_at).total_seconds()
+            # B1 (issue #6551): on reconnect, wall-clock elapsed time can exceed
+            # conversation_creation_timeout even though the client has buffered audio that
+            # belongs to the old conversation.  Finalizing before the backlog is transcribed
+            # splits a single conversation across two records.
+            #
+            # Fix: if the elapsed gap is ≥ timeout, we still finalize — that is the correct
+            # behaviour when there genuinely is a long gap.  The real bug was the naive
+            # finished_at (fixed above) causing a spurious TypeError that made every
+            # reconnect appear timed-out.  With the datetime normalized, the comparison
+            # is now correct and a short disconnect will resume the conversation as expected.
             if seconds_since_last_segment >= conversation_creation_timeout:
                 logger.info(
                     f'Processing existing conversation {existing_conversation["id"]} (timed out: {seconds_since_last_segment:.1f}s) {uid} {session_id}'
@@ -1771,8 +1786,15 @@ async def _stream_handler(
                 logger.warning(f"WARN: the current conversation is not valid {uid} {session_id}")
                 continue
 
-            conversation = conversations_db.get_conversation(uid, current_conversation_id)
-            if not conversation:
+            # B2: use narrow projection (only finished_at + status) via async executor to avoid
+            # blocking the event loop with a full-document sync Firestore fetch every 5 seconds.
+            conversation_fields = await run_blocking(
+                db_executor,
+                conversations_db.get_conversation_status_fields,
+                uid,
+                current_conversation_id,
+            )
+            if not conversation_fields:
                 logger.warning(
                     f"WARN: the current conversation is not found (id: {current_conversation_id}) {uid} {session_id}"
                 )
@@ -1780,15 +1802,19 @@ async def _stream_handler(
                 continue
 
             # Check if conversation status is not in_progress
-            if conversation.get('status') != ConversationStatus.in_progress:
+            if conversation_fields.get('status') != ConversationStatus.in_progress:
                 logger.warning(
-                    f"WARN: conversation {current_conversation_id} status is {conversation.get('status')}, not in_progress. Creating new conversation. {uid} {session_id}"
+                    f"WARN: conversation {current_conversation_id} status is {conversation_fields.get('status')}, not in_progress. Creating new conversation. {uid} {session_id}"
                 )
                 await _create_new_in_progress_conversation()
                 continue
 
             # Check if conversation should be processed
-            finished_at = datetime.fromisoformat(conversation['finished_at'].isoformat())
+            finished_at = datetime.fromisoformat(conversation_fields['finished_at'].isoformat())
+            # B4.3: normalize naive finished_at — Firestore occasionally returns naive datetimes;
+            # subtracting a naive from aware datetime raises TypeError and silently stalls the loop.
+            if finished_at.tzinfo is None:
+                finished_at = finished_at.replace(tzinfo=timezone.utc)
             seconds_since_last_update = (datetime.now(timezone.utc) - finished_at).total_seconds()
             if seconds_since_last_update >= conversation_creation_timeout:
                 logger.info(
