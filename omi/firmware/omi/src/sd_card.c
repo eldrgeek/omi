@@ -28,6 +28,7 @@
 #include <zephyr/sys/atomic.h>
 
 #include "rtc.h"
+#include "wdog_facade.h"
 
 LOG_MODULE_REGISTER(sd_card, CONFIG_LOG_DEFAULT_LEVEL);
 
@@ -170,8 +171,9 @@ static int lfs_disk_erase_cb(const struct lfs_config *c, lfs_block_t block)
 static int lfs_disk_sync_cb(const struct lfs_config *c)
 {
     (void) c;
-    (void) disk_access_ioctl(DISK_DRIVE_NAME, DISK_IOCTL_CTRL_SYNC, NULL);
-    return LFS_ERR_OK;
+    /* F6c: propagate ioctl failure so LittleFS knows the sync did not complete */
+    int ret = disk_access_ioctl(DISK_DRIVE_NAME, DISK_IOCTL_CTRL_SYNC, NULL);
+    return (ret == 0) ? LFS_ERR_OK : LFS_ERR_IO;
 }
 
 /* LFS config â€” block_count filled at runtime from DISK_IOCTL_GET_SECTOR_COUNT */
@@ -363,13 +365,19 @@ static void process_write_data_req(const sd_req_t *req)
 
     if (should_rotate_file()) {
         LOG_INF("[SD_WORK] Rotating file after 30 min");
-        if (!spi_woken) { sd_set_io_low_power(false); spi_woken = true; }
+        if (!spi_woken) {
+            sd_set_io_low_power(false);
+            spi_woken = true;
+        }
         flush_batch_buffer();
         create_audio_file_with_timestamp();
     }
 
     if (write_batch_offset + req->u.write.len > sizeof(write_batch_buffer)) {
-        if (!spi_woken) { sd_set_io_low_power(false); spi_woken = true; }
+        if (!spi_woken) {
+            sd_set_io_low_power(false);
+            spi_woken = true;
+        }
         flush_batch_buffer();
         if (write_batch_offset + req->u.write.len > sizeof(write_batch_buffer)) {
             LOG_ERR("[SD_WORK] batch buffer overflow guard len=%u off=%u",
@@ -387,7 +395,10 @@ static void process_write_data_req(const sd_req_t *req)
     bool queue_pressure_high = queued_writes >= (SD_REQ_QUEUE_MSGS / 3);
 
     if (write_batch_counter >= WRITE_BATCH_COUNT || queue_pressure_high) {
-        if (!spi_woken) { sd_set_io_low_power(false); spi_woken = true; }
+        if (!spi_woken) {
+            sd_set_io_low_power(false);
+            spi_woken = true;
+        }
         flush_batch_buffer();
     }
 
@@ -395,7 +406,10 @@ static void process_write_data_req(const sd_req_t *req)
         (bytes_since_sync > 0) && ((k_uptime_get() - last_file_sync_uptime_ms) >= SD_FSYNC_INTERVAL_MS);
 
     if (sync_due_to_interval) {
-        if (!spi_woken) { sd_set_io_low_power(false); spi_woken = true; }
+        if (!spi_woken) {
+            sd_set_io_low_power(false);
+            spi_woken = true;
+        }
         lfs_file_sync(&lfs_fs, &lfs_fil_data);
         data_sync_gen++;
         bytes_since_sync = 0;
@@ -700,6 +714,7 @@ static void cleanup_audio_files_at_boot(void)
             break;
         }
 
+        watchdog_feed(); /* F1: each remove() iteration can take 100+ ms over SPI */
         char path[64];
         build_file_path(target_name, path, sizeof(path));
         int rm = lfs_remove(&lfs_fs, path);
@@ -1231,9 +1246,11 @@ void sd_worker_thread(void)
     }
 
     /* ---- Boot cleanup: remove stale temp/small files ---- */
+    watchdog_feed(); /* F1: feed WDT before potentially-long cleanup traversal */
     cleanup_audio_files_at_boot();
 
     /* ---- Print existing files at boot ---- */
+    watchdog_feed(); /* F1: feed WDT before directory scan */
     print_audio_files_at_boot();
 
     /* ---- Pre-warm LFS block allocator ---- */
@@ -1252,7 +1269,11 @@ void sd_worker_thread(void)
         LOG_INF("[SD_BOOT] Pre-warming LFS allocator (lookahead=%u bytes, %u blocks window)...",
                 LFS_LOOKAHEAD_SIZE,
                 LFS_LOOKAHEAD_SIZE * 8);
+        /* F1: lfs_fs_gc can take 10-50+ s over SPI SD; feed WDT before and
+         * after so the watchdog (default 30 s timeout) does not fire. */
+        watchdog_feed();
         int gc_res = lfs_fs_gc(&lfs_fs);
+        watchdog_feed(); /* F1: feed again after long GC/scan completes */
         int64_t gc_elapsed_ms = k_uptime_get() - gc_start_ms;
         if (gc_res < 0) {
             LOG_WRN("[SD_BOOT] lfs_fs_gc failed: %d (took %lld ms)", gc_res, gc_elapsed_ms);
@@ -1810,8 +1831,7 @@ uint32_t write_to_file(uint8_t *data, uint32_t length)
     if (sd_shutdown_in_progress) {
         int64_t now = k_uptime_get();
         if (now - last_shutdown_drop_log_ms > 1000) {
-            LOG_WRN("write_to_file dropped: SD %s",
-                    sd_shutdown_in_progress ? "shutdown" : "paused");
+            LOG_WRN("write_to_file dropped: SD %s", sd_shutdown_in_progress ? "shutdown" : "paused");
             last_shutdown_drop_log_ms = now;
         }
         return 0;
