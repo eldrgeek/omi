@@ -728,14 +728,30 @@ class CaptureProvider extends ChangeNotifier
     );
   }
 
+  bool _streamAudioToWsInProgress = false;
+
   Future<bool> streamAudioToWs(String deviceId, BleAudioCodec codec) async {
+    if (_streamAudioToWsInProgress) {
+      Logger.debug('streamAudioToWs: already in progress, skipping concurrent call');
+      return false;
+    }
+    _streamAudioToWsInProgress = true;
+    try {
+      return await _streamAudioToWsImpl(deviceId, codec);
+    } finally {
+      _streamAudioToWsInProgress = false;
+    }
+  }
+
+  Future<bool> _streamAudioToWsImpl(String deviceId, BleAudioCodec codec) async {
     Logger.debug('streamAudioToWs in capture_provider');
-    _bleBytesStream?.cancel();
+    await _bleBytesStream?.cancel();
+    _bleBytesStream = null;
     _startMetricsTracking();
     final subscription = await _getBleAudioBytesListener(
       deviceId,
       onAudioBytesReceived: (List<int> value) {
-        final snapshot = List<int>.from(value);
+        final snapshot = Uint8List.fromList(value);
         if (snapshot.isEmpty || snapshot.length < 3) return;
 
         // Track bytes received from BLE
@@ -1279,6 +1295,10 @@ class CaptureProvider extends ChangeNotifier
       if (_recordingDevice != null) {
         BleAudioCodec codec = await _getAudioCodec(_recordingDevice!.id);
         await _initiateWebsocket(audioCodec: codec, source: _getConversationSourceFromDevice());
+        // Also repair a dead BLE subscription — websocket recovery alone is not enough.
+        if (_bleBytesStream == null) {
+          await streamAudioToWs(_recordingDevice!.id, codec);
+        }
         return;
       }
       if (recordingState == RecordingState.record || recordingState == RecordingState.interrupted) {
