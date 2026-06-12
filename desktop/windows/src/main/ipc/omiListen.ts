@@ -6,6 +6,13 @@ import type {
   ListenMessage,
   ListenStartArgs
 } from '../../shared/types'
+import {
+  registerSession,
+  unregisterSession,
+  stopSession,
+  stopSessionsForOwner,
+  sweepDeadOwners
+} from './sessionRegistry'
 
 function buildEndpoint(language: string): string {
   return (
@@ -20,15 +27,6 @@ function buildEndpoint(language: string): string {
   )
 }
 
-type Session = {
-  ws: WebSocket
-  ownerId: number // webContents id for routing replies back
-  source: 'mic' | 'system'
-  closed: boolean
-}
-
-const sessions = new Map<string, Session>()
-
 function emit(ownerId: number, msg: ListenMessage): void {
   const wc = webContents.fromId(ownerId)
   if (wc && !wc.isDestroyed()) {
@@ -36,13 +34,10 @@ function emit(ownerId: number, msg: ListenMessage): void {
   }
 }
 
+// WebSocket map for the feed path (fire-and-forget audio; no Electron dep needed).
+const wsMap = new Map<string, WebSocket>()
+
 function startSession(args: ListenStartArgs, owner: WebContents): void {
-  const existing = sessions.get(args.sessionId)
-  if (existing) {
-    // Already running — caller bug. Tear the old one down to avoid leaks.
-    try { existing.ws.close() } catch { /* ignore */ }
-    sessions.delete(args.sessionId)
-  }
   // Decode (not verify) the JWT to derive the uid for the query param; the
   // backend verifies the token from the Authorization header.
   let uid = ''
@@ -63,11 +58,31 @@ function startSession(args: ListenStartArgs, owner: WebContents): void {
     headers: { Authorization: `Bearer ${args.token}` }
   })
   ws.binaryType = 'arraybuffer'
-  const session: Session = { ws, ownerId: owner.id, source: args.source, closed: false }
-  sessions.set(args.sessionId, session)
+
+  const ownerId = owner.id
+  const sessionId = args.sessionId
+
+  wsMap.set(sessionId, ws)
+
+  const handle = {
+    ownerId,
+    closed: false,
+    close: () => {
+      wsMap.delete(sessionId)
+      try { ws.close() } catch { /* ignore */ }
+    }
+  }
+  registerSession(sessionId, handle)
+
+  // Tear down this session when the owning renderer is destroyed (e.g. window
+  // close or crash) without having sent omi-listen:stop — prevents ghost sessions
+  // that continue billing transcription quota.
+  owner.once('destroyed', () => {
+    stopSessionsForOwner(ownerId)
+  })
 
   ws.on('open', () => {
-    emit(session.ownerId, { sessionId: args.sessionId, kind: 'connected' })
+    emit(ownerId, { sessionId, kind: 'connected' })
   })
 
   ws.on('message', (data, isBinary) => {
@@ -81,8 +96,8 @@ function startSession(args: ListenStartArgs, owner: WebContents): void {
       return
     }
     if (Array.isArray(json)) {
-      emit(session.ownerId, {
-        sessionId: args.sessionId,
+      emit(ownerId, {
+        sessionId,
         kind: 'segments',
         segments: json as BackendSegment[]
       })
@@ -91,13 +106,13 @@ function startSession(args: ListenStartArgs, owner: WebContents): void {
     if (json && typeof json === 'object' && 'type' in (json as object)) {
       const obj = json as Record<string, unknown>
       const event: ListenEvent = { type: String(obj.type), raw: obj }
-      emit(session.ownerId, { sessionId: args.sessionId, kind: 'event', event })
+      emit(ownerId, { sessionId, kind: 'event', event })
     }
   })
 
   ws.on('error', (err) => {
-    emit(session.ownerId, {
-      sessionId: args.sessionId,
+    emit(ownerId, {
+      sessionId,
       kind: 'error',
       message: err.message,
       fatal: ws.readyState !== WebSocket.OPEN
@@ -105,11 +120,12 @@ function startSession(args: ListenStartArgs, owner: WebContents): void {
   })
 
   ws.on('close', (code, reasonBuf) => {
-    if (session.closed) return
-    session.closed = true
-    sessions.delete(args.sessionId)
-    emit(session.ownerId, {
-      sessionId: args.sessionId,
+    if (handle.closed) return
+    handle.closed = true
+    wsMap.delete(sessionId)
+    unregisterSession(sessionId)
+    emit(ownerId, {
+      sessionId,
       kind: 'closed',
       code,
       reason: reasonBuf.toString()
@@ -118,17 +134,9 @@ function startSession(args: ListenStartArgs, owner: WebContents): void {
 }
 
 function feedSession(sessionId: string, pcm: ArrayBuffer): void {
-  const s = sessions.get(sessionId)
-  if (!s || s.ws.readyState !== WebSocket.OPEN) return
-  s.ws.send(pcm)
-}
-
-function stopSession(sessionId: string): void {
-  const s = sessions.get(sessionId)
-  if (!s) return
-  s.closed = true
-  sessions.delete(sessionId)
-  try { s.ws.close() } catch { /* ignore */ }
+  const ws = wsMap.get(sessionId)
+  if (!ws || ws.readyState !== WebSocket.OPEN) return
+  ws.send(pcm)
 }
 
 export function registerOmiListenHandlers(): void {
@@ -142,4 +150,14 @@ export function registerOmiListenHandlers(): void {
   ipcMain.on('omi-listen:feed', (_e, sessionId: string, pcm: ArrayBuffer) => {
     feedSession(sessionId, pcm)
   })
+
+  // Periodic sweep: close sessions whose owning renderer no longer exists.
+  // Catches the case where the destroyed event fires before wiring, or renderer
+  // crashes in a gap between owner.once('destroyed') registration and the event.
+  setInterval(() => {
+    sweepDeadOwners((ownerId) => {
+      const wc = webContents.fromId(ownerId)
+      return wc != null && !wc.isDestroyed()
+    })
+  }, 30_000)
 }
