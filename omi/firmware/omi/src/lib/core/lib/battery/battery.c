@@ -163,11 +163,21 @@ int battery_get_millivolt(uint16_t *battery_millivolt)
     }
     adc_mv /= ADC_TOTAL_SAMPLES;
 
-    // Convert ADC value to millivolts
-    ret |= adc_raw_to_millivolts(adc_vref, ADC_GAIN, ADC_RESOLUTION, &adc_mv);
+    /* F5: guard adc_raw_to_millivolts failure — if it fails, adc_mv still
+     * contains a raw ADC count (0-4095), not millivolts.  Using raw counts
+     * with the voltage divider multiplier produces wildly wrong results. */
+    int conv_ret = adc_raw_to_millivolts(adc_vref, ADC_GAIN, ADC_RESOLUTION, &adc_mv);
+    ret |= conv_ret;
 
-    // Calculate battery voltage.
-    *battery_millivolt = adc_mv * ((R1 + R2) / R2);
+    if (conv_ret == 0) {
+        /* F5: multiply before divide to preserve fractional precision.
+         * (R1+R2)/R2 = (1037+510)/510 = 1547/510 ≈ 3.034 → was truncated to 3.
+         * adc_mv * (R1+R2) / R2 keeps the full precision in integer math. */
+        *battery_millivolt = (uint16_t) ((uint32_t) adc_mv * (R1 + R2) / R2);
+    } else {
+        LOG_WRN("adc_raw_to_millivolts failed (%d); skipping voltage calculation", conv_ret);
+        *battery_millivolt = 0;
+    }
     k_mutex_unlock(&battery_mut);
 
     LOG_DBG("%d mV", *battery_millivolt);
@@ -177,11 +187,16 @@ int battery_get_millivolt(uint16_t *battery_millivolt)
 int battery_get_percentage(uint8_t *battery_percentage, uint16_t battery_millivolt)
 {
 
-    // Ensure voltage is within bounds
-    if (battery_millivolt > battery_states[0].voltage)
+    /* F5: guard bounds with early return so the interpolation loop is only
+     * reached for voltages actually within the table range. */
+    if (battery_millivolt > battery_states[0].voltage) {
         *battery_percentage = 100;
-    if (battery_millivolt < battery_states[BATTERY_STATES_COUNT - 1].voltage)
+        return 0;
+    }
+    if (battery_millivolt < battery_states[BATTERY_STATES_COUNT - 1].voltage) {
         *battery_percentage = 0;
+        return 0;
+    }
 
     for (uint16_t i = 0; i < BATTERY_STATES_COUNT - 1; i++) {
         // Find the two points battery_millivolt is between
