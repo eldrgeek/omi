@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
@@ -24,11 +25,30 @@ import 'package:omi/utils/wal_file_manager.dart';
 /// below ('failed' with totalSegments==0) as the durable signal.
 const _kBackendBusyErrorHint = 'background worker likely died';
 
+/// Minimal async mutex: queues callers so only one executes at a time.
+/// No external dependencies — just Future chaining.
+class _AsyncMutex {
+  Future<void> _last = Future.value();
+
+  Future<T> protect<T>(Future<T> Function() fn) {
+    final next = _last.then((_) => fn());
+    _last = next.then((_) {}, onError: (_) {});
+    return next;
+  }
+}
+
 class LocalWalSyncImpl implements LocalWalSync {
   List<Wal> _wals = const [];
 
   List<WalFrame> _frames = [];
   List<bool> _frameSynced = [];
+
+  /// Index from FrameSyncKey → frame position, kept in sync with _frames mutations.
+  /// Turns markFrameSynced from O(n) scan to O(1) lookup.
+  final HashMap<FrameSyncKey, int> _frameSyncKeyIndex = HashMap();
+
+  /// Serializes all mutations of _wals across async boundaries.
+  final _AsyncMutex _walsMutex = _AsyncMutex();
 
   Timer? _chunkingTimer;
   Timer? _flushingTimer;
@@ -74,15 +94,17 @@ class LocalWalSyncImpl implements LocalWalSync {
 
   @override
   Future<void> addExternalWal(Wal wal) async {
-    final existingIndex = _wals.indexWhere((w) => w.id == wal.id);
-    if (existingIndex >= 0) {
-      Logger.debug("LocalWalSync: WAL ${wal.id} already exists, skipping");
-      return;
-    }
-    _wals.add(wal);
-    await _saveWalsToFile();
+    await _walsMutex.protect(() async {
+      final existingIndex = _wals.indexWhere((w) => w.id == wal.id);
+      if (existingIndex >= 0) {
+        Logger.debug("LocalWalSync: WAL ${wal.id} already exists, skipping");
+        return;
+      }
+      _wals.add(wal);
+      await _saveWalsToFile();
+      Logger.debug("LocalWalSync: Added external WAL ${wal.id} (${wal.seconds}s)");
+    });
     listener.onWalUpdated();
-    Logger.debug("LocalWalSync: Added external WAL ${wal.id} (${wal.seconds}s)");
   }
 
   @override
@@ -137,6 +159,7 @@ class LocalWalSyncImpl implements LocalWalSync {
 
     _frames = [];
     _frameSynced = [];
+    _frameSyncKeyIndex.clear();
   }
 
   @override
@@ -147,6 +170,7 @@ class LocalWalSyncImpl implements LocalWalSync {
     await _flush();
     _frames = [];
     _frameSynced = [];
+    _frameSyncKeyIndex.clear();
 
     _framesPerSecond = codec.getFramesPerSecond();
     _codec = codec;
@@ -163,6 +187,11 @@ class LocalWalSyncImpl implements LocalWalSync {
       Logger.debug("Frames are empty");
       return;
     }
+    return _walsMutex.protect(() => _chunkLocked());
+  }
+
+  Future _chunkLocked() async {
+    if (_frames.isEmpty) return;
 
     var lossesThreshold = 10 * _framesPerSecond;
     var timerEnd = DateTime.now().millisecondsSinceEpoch ~/ 1000 - newFrameSyncDelaySeconds;
@@ -243,6 +272,7 @@ class LocalWalSyncImpl implements LocalWalSync {
 
     _frames.removeRange(0, pivot);
     _frameSynced.removeRange(0, pivot);
+    _rebuildFrameSyncIndex();
   }
 
   Future _flush() async {
@@ -252,35 +282,41 @@ class LocalWalSyncImpl implements LocalWalSync {
       final wal = _wals[i];
 
       if (wal.storage == WalStorage.mem) {
-        String? filePath = await Wal.getFilePath(wal.getFileName());
-        if (filePath == null) {
-          DebugLogManager.logError('LocalWalSync flush error: Flush failed: cannot get file path', null, null, {
+        try {
+          String? filePath = await Wal.getFilePath(wal.getFileName());
+          if (filePath == null) {
+            DebugLogManager.logError('LocalWalSync flush error: cannot get file path', null, null, {
+              'walId': wal.id,
+              'timerStart': wal.timerStart,
+            });
+            wal.status = WalStatus.corrupted;
+            _wals[i] = wal;
+            continue;
+          }
+
+          List<int> data = [];
+          for (int j = 0; j < wal.data.length; j++) {
+            var frame = wal.data[j];
+            data.addAll(Uint32List.fromList([frame.length]).buffer.asUint8List());
+            data.addAll(frame is Uint8List ? frame : Uint8List.fromList(frame));
+          }
+          final file = File(filePath);
+          await file.writeAsBytes(data);
+          wal.filePath = wal.getFileName();
+          wal.storage = WalStorage.disk;
+
+          Logger.debug("_flush file ${wal.filePath}");
+          flushedCount++;
+
+          _wals[i] = wal;
+        } catch (e) {
+          DebugLogManager.logError(e, null, 'LocalWalSync flush error: ${e.toString()}', {
             'walId': wal.id,
             'timerStart': wal.timerStart,
           });
-          throw Exception('Flushing to storage failed. Cannot get file path.');
+          wal.status = WalStatus.corrupted;
+          _wals[i] = wal;
         }
-
-        List<int> data = [];
-        for (int i = 0; i < wal.data.length; i++) {
-          var frame = wal.data[i];
-
-          final byteFrame = ByteData(frame.length);
-          for (int j = 0; j < frame.length; j++) {
-            byteFrame.setUint8(j, frame[j]);
-          }
-          data.addAll(Uint32List.fromList([frame.length]).buffer.asUint8List());
-          data.addAll(byteFrame.buffer.asUint8List());
-        }
-        final file = File(filePath);
-        await file.writeAsBytes(data);
-        wal.filePath = wal.getFileName();
-        wal.storage = WalStorage.disk;
-
-        Logger.debug("_flush file ${wal.filePath}");
-        flushedCount++;
-
-        _wals[i] = wal;
       }
     }
 
@@ -354,6 +390,11 @@ class LocalWalSyncImpl implements LocalWalSync {
   /// to ensure no audio is lost in memory.
   Future<void> finalizeCurrentSession() async {
     if (_frames.isEmpty) return;
+    return _walsMutex.protect(() => _finalizeCurrentSessionLocked());
+  }
+
+  Future<void> _finalizeCurrentSessionLocked() async {
+    if (_frames.isEmpty) return;
 
     final high = _frames.length;
     if (high <= 0) return;
@@ -413,6 +454,7 @@ class LocalWalSyncImpl implements LocalWalSync {
 
     _frames = [];
     _frameSynced = [];
+    _frameSyncKeyIndex.clear();
 
     // Flush all in-memory WALs to disk immediately
     await _flush();
@@ -498,17 +540,23 @@ class LocalWalSyncImpl implements LocalWalSync {
 
   @override
   void onFrameCaptured(WalFrame frame) {
+    _frameSyncKeyIndex[frame.syncKey] = _frames.length;
     _frames.add(frame);
     _frameSynced.add(false);
   }
 
   @override
   void markFrameSynced(FrameSyncKey key) {
-    for (int i = _frames.length - 1; i >= 0; i--) {
-      if (_frames[i].syncKey == key) {
-        _frameSynced[i] = true;
-        break;
-      }
+    final idx = _frameSyncKeyIndex[key];
+    if (idx != null && idx < _frameSynced.length) {
+      _frameSynced[idx] = true;
+    }
+  }
+
+  void _rebuildFrameSyncIndex() {
+    _frameSyncKeyIndex.clear();
+    for (int i = 0; i < _frames.length; i++) {
+      _frameSyncKeyIndex[_frames[i].syncKey] = i;
     }
   }
 

@@ -225,13 +225,8 @@ class SDCardWalSyncImpl implements SDCardWalSync {
 
     for (int i = 0; i < chunk.length; i++) {
       var frame = chunk[i];
-
-      final byteFrame = ByteData(frame.length);
-      for (int i = 0; i < frame.length; i++) {
-        byteFrame.setUint8(i, frame[i]);
-      }
       data.addAll(Uint32List.fromList([frame.length]).buffer.asUint8List());
-      data.addAll(byteFrame.buffer.asUint8List());
+      data.addAll(frame is Uint8List ? frame : Uint8List.fromList(frame));
     }
     final file = File(filePath);
     await file.writeAsBytes(data);

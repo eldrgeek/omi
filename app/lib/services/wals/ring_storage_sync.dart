@@ -614,12 +614,8 @@ class RingStorageSyncImpl implements RingStorageSync {
 
     final List<int> data = [];
     for (final frame in frames) {
-      final byteFrame = ByteData(frame.length);
-      for (int j = 0; j < frame.length; j++) {
-        byteFrame.setUint8(j, frame[j]);
-      }
       data.addAll(Uint32List.fromList([frame.length]).buffer.asUint8List());
-      data.addAll(byteFrame.buffer.asUint8List());
+      data.addAll(frame is Uint8List ? frame : Uint8List.fromList(frame));
     }
 
     final file = File(filePath);

@@ -314,14 +314,14 @@ class StorageSyncImpl implements StorageSync {
             'StorageSync: Downloading file ${i + 1}/${wals.length} (index=${wal.fileNum}, size=${wal.storageTotalBytes})');
         bool complete = await _syncSingleFile(wal, progress: progress, fileIndex: i, totalFiles: wals.length);
 
-        wal.status = WalStatus.synced;
-
         // If transfer was interrupted (BLE disconnect), save what we have and stop
         if (!complete) {
           Logger.debug('StorageSync: File ${wal.fileNum} incomplete (device disconnected), stopping download phase');
           listener.onWalUpdated();
           break;
         }
+
+        wal.status = WalStatus.synced;
 
         // Delete the file from device after successful BLE transfer (per PR #5905)
         if (wal.fileNum >= 0) {
@@ -529,7 +529,7 @@ class StorageSyncImpl implements StorageSync {
       if (!completer.isCompleted) {
         Logger.debug(
             'StorageSync: BLE stream closed for file ${wal.fileNum} (offset=$offset/${wal.storageTotalBytes}, frames=${bytesData.length})');
-        completer.complete(true);
+        completer.complete(false); // BLE disconnect = transfer incomplete
       }
     });
 
@@ -606,13 +606,8 @@ class StorageSyncImpl implements StorageSync {
     List<int> data = [];
     for (int i = 0; i < frames.length; i++) {
       var frame = frames[i];
-
-      final byteFrame = ByteData(frame.length);
-      for (int j = 0; j < frame.length; j++) {
-        byteFrame.setUint8(j, frame[j]);
-      }
       data.addAll(Uint32List.fromList([frame.length]).buffer.asUint8List());
-      data.addAll(byteFrame.buffer.asUint8List());
+      data.addAll(frame is Uint8List ? frame : Uint8List.fromList(frame));
     }
 
     final file = File(filePath);
