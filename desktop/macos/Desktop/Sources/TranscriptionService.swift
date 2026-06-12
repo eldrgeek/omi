@@ -403,8 +403,9 @@ class TranscriptionService {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
             guard let self = self else { return }
             guard self.webSocketTask?.state == .running else {
-                log("TranscriptionService: WebSocket not running after handshake — triggering reconnect")
-                self.cleanupAndReconnect()
+                // Not yet running at 0.5s — likely a slow network. The 10s connect-timeout
+                // Task below will trigger reconnect if the handshake never completes; don't
+                // burn a reconnect attempt racing the handshake here.
                 return
             }
             self.isConnected = true
