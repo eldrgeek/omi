@@ -197,6 +197,13 @@ final class UpdaterDelegate: NSObject, SPUUpdaterDelegate {
       return false
     }
 
+    // Defer if audio capture or BLE recording is active — restarting mid-session would
+    // drop audio and split the conversation.
+    if AppState.current?.isTranscribing == true {
+      logSync("Sparkle: Deferring update v\(version) — audio capture session is active")
+      return false
+    }
+
     if let lastSpeech = VADGateService.lastSpeechAt {
       let secondsSinceSpeech = Date().timeIntervalSince(lastSpeech)
       if secondsSinceSpeech < UpdaterDelegate.activeCallSilenceWindow {
