@@ -731,12 +731,21 @@ class AudioCaptureService: @unchecked Sendable {
             return
         }
 
-        // Install format listener on new device
+        // Install format listener on new device.
+        // Always remove any previously tracked block first — a rapid plug/unplug can
+        // leave a registered-but-untracked block if isReconfiguring suppressed the
+        // intervening handleConfigurationChange cleanup.
         var formatAddress = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyStreamFormat,
             mScope: kAudioDevicePropertyScopeInput,
             mElement: kAudioObjectPropertyElementMain
         )
+
+        if let oldBlock = deviceFormatListenerBlock, deviceID != kAudioObjectUnknown {
+            var oldAddr = formatAddress
+            AudioObjectRemovePropertyListenerBlock(deviceID, &oldAddr, listenerQueue, oldBlock)
+            deviceFormatListenerBlock = nil
+        }
 
         let formatBlock: AudioObjectPropertyListenerBlock = { [weak self] numberAddresses, addresses in
             self?.audioQueue.async {
